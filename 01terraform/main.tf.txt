@@ -1,0 +1,272 @@
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+
+# ==========================================
+# 1. VARIABLES & PROVIDER
+# ==========================================
+variable "aws_region" {
+  default = "us-east-1"
+}
+
+variable "key_name" {
+  type = string
+}
+
+variable "instance_type" {
+  default = "t3.medium"
+}
+
+variable "kubeadm_token" {
+  default = "abcdef.0123456789abcdef"
+}
+
+provider "aws" {
+  region = var.aws_region
+}
+
+data "aws_ami" "ubuntu" {
+  most_recent = true
+  owners      = ["099720109477"] # Canonical
+
+  filter {
+    name   = "name"
+    values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"]
+  }
+}
+
+# ==========================================
+# 2. VPC & NETWORKING
+# ==========================================
+resource "aws_vpc" "k8s_vpc" {
+  cidr_block           = "10.0.0.0/16"
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+  tags                 = { Name = "tictactoe-k8s-vpc" }
+}
+
+resource "aws_internet_gateway" "k8s_igw" {
+  vpc_id = aws_vpc.k8s_vpc.id
+  tags   = { Name = "tictactoe-k8s-igw" }
+}
+
+resource "aws_subnet" "k8s_public_subnet" {
+  vpc_id                  = aws_vpc.k8s_vpc.id
+  cidr_block              = "10.0.1.0/24"
+  map_public_ip_on_launch = true
+  availability_zone       = "${var.aws_region}a"
+  tags                    = { Name = "tictactoe-k8s-subnet" }
+}
+
+resource "aws_route_table" "k8s_rt" {
+  vpc_id = aws_vpc.k8s_vpc.id
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.k8s_igw.id
+  }
+  tags = { Name = "tictactoe-k8s-rt" }
+}
+
+resource "aws_route_table_association" "k8s_rta" {
+  subnet_id      = aws_subnet.k8s_public_subnet.id
+  route_table_id = aws_route_table.k8s_rt.id
+}
+
+# ==========================================
+# 3. SECURITY GROUP
+# ==========================================
+resource "aws_security_group" "k8s_sg" {
+  name        = "tictactoe-k8s-sg"
+  description = "Allow SSH, HTTP/HTTPS Ingress, NodePorts, and internal k8s traffic"
+  vpc_id      = aws_vpc.k8s_vpc.id
+
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    from_port   = 30000
+    to_port     = 32767
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    from_port = 0
+    to_port   = 0
+    protocol  = "-1"
+    self      = true
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = { Name = "tictactoe-k8s-sg" }
+}
+
+# ==========================================
+# 4. SHARED BOOTSTRAP SCRIPT
+# ==========================================
+locals {
+  common_setup = <<-EOF
+    #!/bin/bash
+    set -euxo pipefail
+
+    swapoff -a
+    sed -i '/ swap / s/^\(.*\)$/#\1/g' /etc/fstab
+
+    cat <<EOT | tee /etc/modules-load.d/k8s.conf
+    overlay
+    br_netfilter
+    EOT
+    modprobe overlay
+    modprobe br_netfilter
+
+    cat <<EOT | tee /etc/sysctl.d/k8s.conf
+    net.bridge.bridge-nf-call-iptables  = 1
+    net.bridge.bridge-nf-call-ip6tables = 1
+    net.ipv4.ip_forward                 = 1
+    EOT
+    sysctl --system
+
+    apt-get update -y
+    apt-get install -y ca-certificates curl gnupg apt-transport-https netcat-openbsd
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://docker.com | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+    chmod a+r /etc/apt/keyrings/docker.gpg
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://docker.com $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | tee /etc/apt/sources.list.d/docker.list > /dev/null
+    apt-get update -y
+    apt-get install -y containerd.io
+
+    mkdir -p /etc/containerd
+    containerd config default | tee /etc/containerd/config.toml > /dev/null
+    sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
+    systemctl restart containerd
+    systemctl enable containerd
+
+    curl -fsSL https://k8s.io | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+    echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://k8s.io /' | tee /etc/apt/sources.list.d/kubernetes.list
+    apt-get update -y
+    apt-get install -y kubelet kubeadm kubectl
+    apt-mark hold kubelet kubeadm kubectl
+    systemctl enable --now kubelet
+  EOF
+}
+
+# ==========================================
+# 5. CONTROL PLANE EC2 INSTANCE
+# ==========================================
+resource "aws_instance" "control_plane" {
+  ami                         = data.aws_ami.ubuntu.id
+  instance_type               = var.instance_type
+  key_name                    = var.key_name
+  subnet_id                   = aws_subnet.k8s_public_subnet.id
+  vpc_security_group_ids      = [aws_security_group.k8s_sg.id]
+  associate_public_ip_address = true
+
+  root_block_device {
+    volume_size = 25
+    volume_type = "gp3"
+  }
+
+  user_data = <<-EOF
+    ${local.common_setup}
+    hostnamectl set-hostname k8s-control-plane
+
+    kubeadm init \
+          --token=${var.kubeadm_token} \
+                --token-ttl=0 \
+                      --pod-network-cidr=192.168.0.0/16 \
+                            --apiserver-advertise-address=$(hostname -I | awk '{print $1}')
+
+    mkdir -p /home/ubuntu/.kube /root/.kube
+    cp -i /etc/kubernetes/admin.conf /home/ubuntu/.kube/config
+    cp -i /etc/kubernetes/admin.conf /root/.kube/config
+    chown -R ubuntu:ubuntu /home/ubuntu/.kube
+
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f https://githubusercontent.com
+  EOF
+
+  tags = {
+    Name = "k8s-control-plane"
+    Role = "control-plane"
+  }
+}
+
+# ==========================================
+# 6. WORKER NODE EC2 INSTANCE (AUTO-JOINS)
+# ==========================================
+resource "aws_instance" "worker_node" {
+  ami                         = data.aws_ami.ubuntu.id
+  instance_type               = var.instance_type
+  key_name                    = var.key_name
+  subnet_id                   = aws_subnet.k8s_public_subnet.id
+  vpc_security_group_ids      = [aws_security_group.k8s_sg.id]
+  associate_public_ip_address = true
+  depends_on                  = [aws_instance.control_plane]
+
+  root_block_device {
+    volume_size = 25
+    volume_type = "gp3"
+  }
+
+  user_data = <<-EOF
+    ${local.common_setup}
+    hostnamectl set-hostname k8s-worker-1
+
+    until nc -z ${aws_instance.control_plane.private_ip} 6443; do
+      echo "Waiting for Control Plane API server..."
+      sleep 10
+    done
+
+    kubeadm join ${aws_instance.control_plane.private_ip}:6443 \
+          --token ${var.kubeadm_token} \
+                --discovery-token-unsafe-skip-ca-verification
+  EOF
+
+  tags = {
+    Name = "k8s-worker-1"
+    Role = "worker"
+  }
+}
+
+# ==========================================
+# 7. OUTPUTS
+# ==========================================
+output "control_plane_public_ip" {
+  value = aws_instance.control_plane.public_ip
+}
+
+output "worker_node_public_ip" {
+  value = aws_instance.worker_node.public_ip
+}
+
+output "ssh_command" {
+  value = "ssh -i ${var.key_name}.pem ubuntu@${aws_instance.control_plane.public_ip}"
+}
