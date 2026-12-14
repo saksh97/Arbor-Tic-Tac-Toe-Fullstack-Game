@@ -1,0 +1,31 @@
+namespace: tictactoe
+
+frontend:
+  replicaCount: 2
+  image:
+    repository: saksh1997/tictactoe-frontend
+    tag: "v1.0.0"
+    pullPolicy: Always
+  port: 3000
+
+backend:
+  replicaCount: 1
+  image:
+    repository: saksh1997/tictactoe-backend
+    tag: "v1.0.0"
+    pullPolicy: IfNotPresent
+  port: 4000
+
+mongodb:
+  image: mongo:7
+  port: 27017
+  storageSize: 2Gi
+
+config:
+  mongoUri: "mongodb://mongodb-service:27017/tictactoe"
+  jwtSecret: "supersecretprojectkey"
+
+ingress:
+  enabled: true
+  className: nginx
+  host: "" # Leave blank to access directly via AWS EC2 Public IP / LoadBalancer DNS
